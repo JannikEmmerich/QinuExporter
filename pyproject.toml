@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qinu-exporter"
+dynamic = ["version"]
+description = "Prometheus exporter for the temperatures of Qinu cryostats"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "requests>=2.20",
+    "prometheus_client>=0.12",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+qinu-exporter = "qinu_exporter:main"
+
+[tool.setuptools]
+py-modules = ["qinu_exporter"]
+
+[tool.setuptools.dynamic]
+version = { attr = "qinu_exporter.__version__" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
