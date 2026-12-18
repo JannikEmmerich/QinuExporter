@@ -13,6 +13,7 @@ from prometheus_client.parser import text_string_to_metric_families
 import qinu_exporter
 from qinu_exporter import (
     QinuCollector,
+    Reading,
     Target,
     main,
     parse_target,
@@ -20,16 +21,30 @@ from qinu_exporter import (
     run_once,
 )
 
-OLD_READING = {"MC": {"T": 1.0}}
-LATEST_READING = {
-    "100K": {"T": 95.2},
-    "20K": {"T": 18.7},
-    "4K": {"T": 3.91},
-    "Still": {"T": 0.812},
-    "MC": {"T": 0.0123},
-    "MC_2": {"T": 0.0125},
+# A real response of the /thermometers endpoint: two groups of thermometers.
+RESPONSE = [
+    {
+        "Pipeline": {"V": 1.9769287109375, "T": 3.424334439090084},
+        "FI-4K": {"V": 1.9292449951171875, "T": 4.94576906108035},
+        "HT-20K": {"V": 1.0259246826171875, "T": 24.768373520208915},
+        "FI-Still": {"V": 2.552642822265625, "T": 0.2047137451042412},
+    },
+    {
+        "100K": {"V": 0.887227, "T": 98.291},
+        "20K": {"V": 1.372196, "T": 16.788},
+        "4K": {"V": 1.942253, "T": 3.729},
+        "Still": {"V": 2.463163, "T": 0.618},
+        "MC": {"R": 16031.38, "T": 0.02407426},
+        "Heater": {"R": 0.001597, "T": 0},
+    },
+]
+# Expected readings: both groups, without the heater (T = 0).
+EXPECTED = {
+    sensor: Reading(entry["T"], entry.get("V"), entry.get("R"))
+    for group in RESPONSE
+    for sensor, entry in group.items()
+    if sensor != "Heater"
 }
-LATEST_READING_T = {k: v["T"] for k, v in LATEST_READING.items()}
 
 
 class FakeGHS:
@@ -37,7 +52,7 @@ class FakeGHS:
 
     def __init__(self, status=200, body=None):
         self.status = status
-        self.body = json.dumps([OLD_READING, LATEST_READING]) if body is None else body
+        self.body = json.dumps(RESPONSE) if body is None else body
         self.paths = []
         fake = self
 
@@ -114,26 +129,48 @@ def test_parse_target_invalid(spec):
 # --- parse_thermometers -----------------------------------------------------
 
 
-def test_parse_uses_latest_reading():
-    assert parse_thermometers([OLD_READING, LATEST_READING]) == LATEST_READING_T
+def test_parse_real_response():
+    readings = parse_thermometers(RESPONSE)
+    assert readings == EXPECTED
+    assert set(readings) == {
+        "Pipeline", "FI-4K", "HT-20K", "FI-Still", "100K", "20K", "4K", "Still", "MC"
+    }
+    assert readings["MC"] == Reading(0.02407426, None, 16031.38)
+    assert readings["Still"] == Reading(0.618, 2.463163, None)
 
 
+def test_parse_skips_missing_group():
+    assert parse_thermometers([None, RESPONSE[1]]) == {
+        k: v for k, v in EXPECTED.items() if k in RESPONSE[1]
+    }
 
-def test_parse_accepts_single_reading():
-    assert parse_thermometers({"MC": {"T": "0.01"}}) == {"MC": 0.01}
+
+def test_parse_later_group_wins_on_duplicate_name():
+    data = [{"4K": {"T": 4.0}}, {"4K": {"T": 3.9}}]
+    assert parse_thermometers(data) == {"4K": Reading(3.9, None, None)}
+
+
+def test_parse_accepts_single_group():
+    assert parse_thermometers({"MC": {"T": "0.01"}}) == {"MC": Reading(0.01, None, None)}
 
 
 def test_parse_skips_invalid_values_and_other_fields():
-    reading = {
+    group = {
         "time": 1700000000,
         "MC": {"T": 0.01, "R": 12345.0},
-        "Still": {"T": None},
+        "Heater": {"R": 0.001597, "T": 0},
+        "Cold": {"T": -1.0},
+        "Still": {"T": None, "V": 2.4},
         "4K": {"T": "n/a"},
         "20K": {"T": float("nan")},
         "100K": {"T": True},
+        "Odd": {"T": 5.0, "V": "n/a", "R": float("inf")},
         "extra": {"R": 5.0},
     }
-    assert parse_thermometers([reading]) == {"MC": 0.01}
+    assert parse_thermometers([group]) == {
+        "MC": Reading(0.01, None, 12345.0),
+        "Odd": Reading(5.0, None, None),
+    }
 
 
 @pytest.mark.parametrize("data", [[], "error", None, {"time": 1}, [{"MC": 0.1}]])
@@ -150,9 +187,22 @@ def test_collector_exports_temperatures():
         samples = scrape(QinuCollector([Target("fridge1", "http://%s/" % ghs.address)]))
         assert ghs.paths == ["/thermometers"]
 
-    for sensor, value in LATEST_READING_T.items():
-        key = ("qinu_temperature_kelvin", (("cryostat", "fridge1"), ("sensor", sensor)))
-        assert samples[key] == pytest.approx(value)
+    def labels(sensor):
+        return (("cryostat", "fridge1"), ("sensor", sensor))
+
+    for sensor, reading in EXPECTED.items():
+        assert samples[("qinu_temperature_kelvin", labels(sensor))] == pytest.approx(
+            reading.temperature
+        )
+    assert samples[("qinu_thermometer_voltage_volts", labels("Pipeline"))] == pytest.approx(
+        1.9769287109375
+    )
+    assert samples[("qinu_thermometer_resistance_ohms", labels("MC"))] == pytest.approx(16031.38)
+    # Only diode thermometers have a voltage, only resistance thermometers a resistance.
+    assert ("qinu_thermometer_voltage_volts", labels("MC")) not in samples
+    assert ("qinu_thermometer_resistance_ohms", labels("Pipeline")) not in samples
+    # The heater channel is no thermometer.
+    assert not [k for k in samples if dict(k[1]).get("sensor") == "Heater"]
     assert samples[("qinu_up", (("cryostat", "fridge1"),))] == 1.0
     assert samples[("qinu_query_duration_seconds", (("cryostat", "fridge1"),))] >= 0
 
@@ -197,7 +247,10 @@ def test_once_prints_temperatures():
         collector = QinuCollector([Target("fridge1", "http://%s/" % ghs.address)])
         assert run_once(collector, out) == 0
     text = out.getvalue()
-    assert "fridge1" in text and "MC_2" in text and "0.0123 K" in text
+    assert "fridge1" in text and "Heater" not in text
+    assert "Pipeline" in text and "V = 1.97693 V" in text
+    assert "MC" in text and "0.0240743 K" in text and "R = 16031.4 Ohm" in text
+    text.encode("cp1252")  # printable on a Windows console
 
 
 def test_main_once_fails_for_unreachable_target(capsys):
@@ -266,5 +319,7 @@ def test_http_endpoint_serves_metrics(monkeypatch):
             stop.set()
             runner.join(5)
     assert result["code"] == 0
-    assert 'qinu_temperature_kelvin{cryostat="f",sensor="MC"} 0.0123' in body
+    assert 'qinu_temperature_kelvin{cryostat="f",sensor="MC"} 0.02407426' in body
+    assert 'qinu_temperature_kelvin{cryostat="f",sensor="FI-Still"} 0.2047137451042412' in body
+    assert 'qinu_thermometer_resistance_ohms{cryostat="f",sensor="MC"} 16031.38' in body
     assert 'qinu_up{cryostat="f"} 1.0' in body

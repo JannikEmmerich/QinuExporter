@@ -2,12 +2,16 @@
 """Prometheus exporter for Qinu cryostat temperatures.
 
 On every Prometheus scrape the exporter queries the ``/thermometers`` endpoint
-of the Qinu gas handling system (GHS) web server and exposes the most recent
+of the Qinu gas handling system (GHS) web server and exposes the current
 reading of every thermometer.
 
 Exposed metrics (``cryostat`` is the configured target name):
 
-* ``qinu_temperature_kelvin{cryostat, sensor}`` - latest temperature per sensor
+* ``qinu_temperature_kelvin{cryostat, sensor}`` - temperature per sensor
+* ``qinu_thermometer_voltage_volts{cryostat, sensor}`` - raw value of diode
+  thermometers
+* ``qinu_thermometer_resistance_ohms{cryostat, sensor}`` - raw value of
+  resistance thermometers
 * ``qinu_up{cryostat}`` - 1 if the cryostat could be queried, otherwise 0
 * ``qinu_query_duration_seconds{cryostat}`` - time taken by the query
 
@@ -55,9 +59,17 @@ class Target(NamedTuple):
     url: str
 
 
+class Reading(NamedTuple):
+    """Current reading of one thermometer."""
+
+    temperature: float  # kelvin
+    voltage: Optional[float]  # volts ("V"), for diode thermometers
+    resistance: Optional[float]  # ohms ("R"), for resistance thermometers
+
+
 class QueryResult(NamedTuple):
     target: Target
-    temperatures: Optional[Dict[str, float]]  # None if the query failed
+    readings: Optional[Dict[str, Reading]]  # None if the query failed
     duration: float
     error: Optional[str]
 
@@ -82,45 +94,59 @@ def parse_target(spec: str) -> Target:
     return Target(name or urlsplit(url).netloc, url)
 
 
-def parse_thermometers(data: Any) -> Dict[str, float]:
-    """Extract ``{sensor: temperature}`` from a ``/thermometers`` response.
+def _number(value: Any) -> Optional[float]:
+    """Return value as a finite float, or None if it is not one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
-    The GHS returns a list of readings; the last one is the most recent. Each
-    reading maps a sensor name (e.g. ``"MC"``) to a dict holding the
-    temperature under ``"T"``. Sensors whose value is missing, not a number or
-    not finite are left out. Raises ``ValueError`` if the response does not
-    have this shape.
+
+def parse_thermometers(data: Any) -> Dict[str, Reading]:
+    """Extract ``{sensor: Reading}`` from a ``/thermometers`` response.
+
+    The GHS returns a list of groups of thermometers, apparently one per
+    readout device, for example::
+
+        [{"Pipeline": {"V": 1.98, "T": 3.42}, "FI-4K": {...}, ...},
+         {"4K": {"V": 1.94, "T": 3.73}, "MC": {"R": 16031.38, "T": 0.024}, ...}]
+
+    Each group maps a sensor name to its temperature in kelvin (``"T"``) and
+    the raw value it was calculated from: a voltage (``"V"``) for diode
+    thermometers or a resistance (``"R"``) for resistance thermometers.
+
+    All groups are merged; should a sensor name appear twice, the later one
+    wins. Entries without a positive, finite temperature are left out: the
+    ``"Heater"`` channel, for instance, reports ``T = 0``. Raises
+    ``ValueError`` if the response does not have this shape.
     """
-    if isinstance(data, list):
-        if not data:
-            raise ValueError("thermometer list is empty")
-        data = data[-1]
-    if not isinstance(data, dict):
-        raise ValueError("unexpected response format: %s" % type(data).__name__)
+    groups = data if isinstance(data, list) else [data]
+    readings: Dict[str, Reading] = {}
+    entries_seen = 0
+    for group in groups:
+        if not isinstance(group, dict):
+            continue  # skip a group that is missing (e.g. null), keep the others
+        for sensor, entry in group.items():
+            if not isinstance(entry, dict) or "T" not in entry:
+                continue  # not a thermometer entry
+            entries_seen += 1
+            temperature = _number(entry["T"])
+            if temperature is None or temperature <= 0:
+                continue  # no valid temperature, e.g. the heater channel (T = 0)
+            readings[str(sensor)] = Reading(
+                temperature, _number(entry.get("V")), _number(entry.get("R"))
+            )
 
-    temperatures: Dict[str, float] = {}
-    sensors_seen = 0
-    for sensor, reading in data.items():
-        if not isinstance(reading, dict) or "T" not in reading:
-            continue  # not a thermometer entry (e.g. a timestamp field)
-        sensors_seen += 1
-        value = reading["T"]
-        if isinstance(value, bool):
-            continue
-        try:
-            value = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(value):
-            temperatures[str(sensor)] = value
-
-    if sensors_seen == 0:
+    if entries_seen == 0:
         raise ValueError("response contains no thermometer readings")
-    return temperatures
+    return readings
 
 
-def fetch_temperatures(target: Target, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, float]:
-    """Query a cryostat and return its latest temperatures in kelvin."""
+def fetch_readings(target: Target, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Reading]:
+    """Query a cryostat and return the current reading of each thermometer."""
     response = requests.get(target.url + THERMOMETERS_ENDPOINT, timeout=timeout)
     response.raise_for_status()
     return parse_thermometers(response.json())
@@ -143,14 +169,14 @@ class QinuCollector:
     def query(self, target: Target) -> QueryResult:
         start = time.perf_counter()
         try:
-            temperatures: Optional[Dict[str, float]] = fetch_temperatures(target, self.timeout)
+            readings: Optional[Dict[str, Reading]] = fetch_readings(target, self.timeout)
             error = None
         except (requests.RequestException, ValueError) as exc:
             # requests' JSONDecodeError is a subclass of ValueError
-            temperatures, error = None, "%s: %s" % (type(exc).__name__, exc)
+            readings, error = None, "%s: %s" % (type(exc).__name__, exc)
         duration = time.perf_counter() - start
         self._log_state(target, error)
-        return QueryResult(target, temperatures, duration, error)
+        return QueryResult(target, readings, duration, error)
 
     def _log_state(self, target: Target, error: Optional[str]) -> None:
         """Log only when a target changes between up and down, to keep logs short."""
@@ -174,7 +200,17 @@ class QinuCollector:
         return [
             GaugeMetricFamily(
                 "qinu_temperature_kelvin",
-                "Latest temperature reading of a cryostat thermometer in kelvin.",
+                "Temperature of a cryostat thermometer in kelvin.",
+                labels=["cryostat", "sensor"],
+            ),
+            GaugeMetricFamily(
+                "qinu_thermometer_voltage_volts",
+                "Measured voltage of a diode thermometer.",
+                labels=["cryostat", "sensor"],
+            ),
+            GaugeMetricFamily(
+                "qinu_thermometer_resistance_ohms",
+                "Measured resistance of a resistance thermometer.",
                 labels=["cryostat", "sensor"],
             ),
             GaugeMetricFamily(
@@ -194,16 +230,19 @@ class QinuCollector:
         return self._families()
 
     def collect(self) -> Iterator[GaugeMetricFamily]:
-        temperature, up, duration = self._families()
+        families = self._families()
+        temperature, voltage, resistance, up, duration = families
         for result in self.query_all():
             name = result.target.name
-            up.add_metric([name], 0.0 if result.temperatures is None else 1.0)
+            up.add_metric([name], 0.0 if result.readings is None else 1.0)
             duration.add_metric([name], result.duration)
-            for sensor, value in sorted((result.temperatures or {}).items()):
-                temperature.add_metric([name, sensor], value)
-        yield temperature
-        yield up
-        yield duration
+            for sensor, reading in sorted((result.readings or {}).items()):
+                temperature.add_metric([name, sensor], reading.temperature)
+                if reading.voltage is not None:
+                    voltage.add_metric([name, sensor], reading.voltage)
+                if reading.resistance is not None:
+                    resistance.add_metric([name, sensor], reading.resistance)
+        yield from families
 
 
 def _env(name: str, default: Any) -> Any:
@@ -275,15 +314,20 @@ def run_once(collector: QinuCollector, out=None) -> int:
     failed = False
     for result in collector.query_all():
         target = result.target
-        if result.temperatures is None:
+        if result.readings is None:
             failed = True
             print("%s (%s): ERROR %s" % (target.name, target.url, result.error), file=out)
             continue
         print("%s (%s): %.3f s" % (target.name, target.url, result.duration), file=out)
-        if not result.temperatures:
+        if not result.readings:
             print("  (no valid temperature readings)", file=out)
-        for sensor, value in result.temperatures.items():
-            print("  %-10s %.6g K" % (sensor, value), file=out)
+        for sensor, reading in result.readings.items():
+            raw = ""
+            if reading.voltage is not None:
+                raw += "  V = %.6g V" % reading.voltage
+            if reading.resistance is not None:
+                raw += "  R = %.6g Ohm" % reading.resistance  # ASCII: Windows consoles
+            print("  %-10s %-12s%s" % (sensor, "%.6g K" % reading.temperature, raw), file=out)
     return 1 if failed else 0
 
 

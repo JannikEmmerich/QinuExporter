@@ -5,28 +5,46 @@ Windows und Linux mit Python ≥ 3.8 und braucht nur `requests` und
 `prometheus_client`.
 
 Bei jedem Scrape fragt der Exporter den Endpunkt `/thermometers` des
-Webservers des Gas Handling Systems (GHS) ab und liefert den jeweils neuesten
-Messwert jedes Thermometers. Es werden keine alten Werte zwischengespeichert:
-Ist der Kryostat nicht erreichbar, meldet `qinu_up` den Wert 0 und es gibt
-keine Temperaturen.
+Webservers des Gas Handling Systems (GHS) ab und liefert den aktuellen Wert
+jedes Thermometers. Es werden keine alten Werte zwischengespeichert: Ist der
+Kryostat nicht erreichbar, meldet `qinu_up` den Wert 0 und es gibt keine
+Temperaturen.
 
 ## Metriken
 
 | Metrik | Labels | Bedeutung |
 | --- | --- | --- |
-| `qinu_temperature_kelvin` | `cryostat`, `sensor` | neueste Temperatur des Sensors in Kelvin (`100K`, `20K`, `4K`, `Still`, `MC`, `MC_2`, …) |
+| `qinu_temperature_kelvin` | `cryostat`, `sensor` | Temperatur des Sensors in Kelvin |
+| `qinu_thermometer_voltage_volts` | `cryostat`, `sensor` | gemessene Spannung (Diodenthermometer, Feld `V`) |
+| `qinu_thermometer_resistance_ohms` | `cryostat`, `sensor` | gemessener Widerstand (Widerstandsthermometer wie `MC`, Feld `R`) |
 | `qinu_up` | `cryostat` | 1, wenn der Kryostat abgefragt werden konnte, sonst 0 |
 | `qinu_query_duration_seconds` | `cryostat` | Dauer der Abfrage |
 
 Beispiel:
 
 ```
-qinu_temperature_kelvin{cryostat="fridge1",sensor="MC"} 0.0123
-qinu_temperature_kelvin{cryostat="fridge1",sensor="Still"} 0.812
+qinu_temperature_kelvin{cryostat="fridge1",sensor="MC"} 0.02407426
+qinu_temperature_kelvin{cryostat="fridge1",sensor="Still"} 0.618
+qinu_temperature_kelvin{cryostat="fridge1",sensor="Pipeline"} 3.424334439090084
+qinu_thermometer_voltage_volts{cryostat="fridge1",sensor="Still"} 2.463163
+qinu_thermometer_resistance_ohms{cryostat="fridge1",sensor="MC"} 16031.38
 qinu_up{cryostat="fridge1"} 1.0
 ```
 
-Sensoren ohne gültigen Zahlenwert (z. B. `null` oder `NaN`) werden weggelassen.
+### Format von `/thermometers`
+
+Der GHS liefert eine Liste von Gruppen, offenbar eine pro Auslesegerät:
+
+```json
+[{"Pipeline": {"V": 1.977, "T": 3.424}, "FI-4K": {...}, "HT-20K": {...}, "FI-Still": {...}},
+ {"100K": {...}, "20K": {...}, "4K": {...}, "Still": {"V": 2.463, "T": 0.618},
+  "MC": {"R": 16031.38, "T": 0.02407}, "Heater": {"R": 0.001597, "T": 0}}]
+```
+
+Der Exporter führt alle Gruppen zusammen. Die Sensornamen werden unverändert
+als Label `sensor` übernommen. Einträge ohne gültige, positive Temperatur
+werden weggelassen, darunter der Kanal `Heater`, der `T = 0` meldet und kein
+Thermometer ist.
 
 ## Installation
 
