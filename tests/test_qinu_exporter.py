@@ -14,6 +14,7 @@ import qinu_exporter
 from qinu_exporter import (
     QinuCollector,
     Reading,
+    Status,
     Target,
     main,
     parse_target,
@@ -38,7 +39,7 @@ RESPONSE = [
         "Heater": {"R": 0.001597, "T": 0},
     },
 ]
-# Expected readings: both groups, without the heater (T = 0).
+# Expected thermometer readings: both groups, without the heater channel.
 EXPECTED = {
     sensor: Reading(entry["T"], entry.get("V"), entry.get("R"))
     for group in RESPONSE
@@ -130,8 +131,9 @@ def test_parse_target_invalid(spec):
 
 
 def test_parse_real_response():
-    readings = parse_thermometers(RESPONSE)
-    assert readings == EXPECTED
+    status = parse_thermometers(RESPONSE)
+    assert status == Status(EXPECTED, 0.0)  # heater off: T = 0 W
+    readings = status.readings
     assert set(readings) == {
         "Pipeline", "FI-4K", "HT-20K", "FI-Still", "100K", "20K", "4K", "Still", "MC"
     }
@@ -140,25 +142,42 @@ def test_parse_real_response():
 
 
 def test_parse_skips_missing_group():
-    assert parse_thermometers([None, RESPONSE[1]]) == {
-        k: v for k, v in EXPECTED.items() if k in RESPONSE[1]
-    }
+    status = parse_thermometers([None, RESPONSE[1]])
+    assert status.readings == {k: v for k, v in EXPECTED.items() if k in RESPONSE[1]}
+    assert status.heater_power == 0.0
 
 
 def test_parse_later_group_wins_on_duplicate_name():
     data = [{"4K": {"T": 4.0}}, {"4K": {"T": 3.9}}]
-    assert parse_thermometers(data) == {"4K": Reading(3.9, None, None)}
+    assert parse_thermometers(data) == Status({"4K": Reading(3.9, None, None)}, None)
 
 
 def test_parse_accepts_single_group():
-    assert parse_thermometers({"MC": {"T": "0.01"}}) == {"MC": Reading(0.01, None, None)}
+    assert parse_thermometers({"MC": {"T": "0.01"}}).readings == {"MC": Reading(0.01, None, None)}
+
+
+def test_parse_heater_power_while_heating():
+    # While heating, the heater's "T" (watts) is positive: it must not become a temperature.
+    group = dict(RESPONSE[1], Heater={"R": 0.001597, "T": 1.5e-4})
+    status = parse_thermometers([RESPONSE[0], group])
+    assert status.heater_power == 1.5e-4
+    assert status.readings == EXPECTED
+
+
+@pytest.mark.parametrize("entry", [{"T": -1.0}, {"T": None}, {"T": float("nan")}, {"T": "off"}])
+def test_parse_invalid_heater_power(entry):
+    status = parse_thermometers([{"MC": {"T": 0.01}, "Heater": entry}])
+    assert status == Status({"MC": Reading(0.01, None, None)}, None)
+
+
+def test_parse_without_heater():
+    assert parse_thermometers(RESPONSE[:1]).heater_power is None
 
 
 def test_parse_skips_invalid_values_and_other_fields():
     group = {
         "time": 1700000000,
         "MC": {"T": 0.01, "R": 12345.0},
-        "Heater": {"R": 0.001597, "T": 0},
         "Cold": {"T": -1.0},
         "Still": {"T": None, "V": 2.4},
         "4K": {"T": "n/a"},
@@ -167,7 +186,7 @@ def test_parse_skips_invalid_values_and_other_fields():
         "Odd": {"T": 5.0, "V": "n/a", "R": float("inf")},
         "extra": {"R": 5.0},
     }
-    assert parse_thermometers([group]) == {
+    assert parse_thermometers([group]).readings == {
         "MC": Reading(0.01, None, 12345.0),
         "Odd": Reading(5.0, None, None),
     }
@@ -201,8 +220,9 @@ def test_collector_exports_temperatures():
     # Only diode thermometers have a voltage, only resistance thermometers a resistance.
     assert ("qinu_thermometer_voltage_volts", labels("MC")) not in samples
     assert ("qinu_thermometer_resistance_ohms", labels("Pipeline")) not in samples
-    # The heater channel is no thermometer.
+    # The heater channel is no thermometer, but its power is exported.
     assert not [k for k in samples if dict(k[1]).get("sensor") == "Heater"]
+    assert samples[("qinu_heater_power_watts", (("cryostat", "fridge1"),))] == 0.0
     assert samples[("qinu_up", (("cryostat", "fridge1"),))] == 1.0
     assert samples[("qinu_query_duration_seconds", (("cryostat", "fridge1"),))] >= 0
 
@@ -247,7 +267,7 @@ def test_once_prints_temperatures():
         collector = QinuCollector([Target("fridge1", "http://%s/" % ghs.address)])
         assert run_once(collector, out) == 0
     text = out.getvalue()
-    assert "fridge1" in text and "Heater" not in text
+    assert "fridge1" in text and "Heater     0 W" in text
     assert "Pipeline" in text and "V = 1.97693 V" in text
     assert "MC" in text and "0.0240743 K" in text and "R = 16031.4 Ohm" in text
     text.encode("cp1252")  # printable on a Windows console
@@ -322,4 +342,5 @@ def test_http_endpoint_serves_metrics(monkeypatch):
     assert 'qinu_temperature_kelvin{cryostat="f",sensor="MC"} 0.02407426' in body
     assert 'qinu_temperature_kelvin{cryostat="f",sensor="FI-Still"} 0.2047137451042412' in body
     assert 'qinu_thermometer_resistance_ohms{cryostat="f",sensor="MC"} 16031.38' in body
+    assert 'qinu_heater_power_watts{cryostat="f"} 0.0' in body
     assert 'qinu_up{cryostat="f"} 1.0' in body
