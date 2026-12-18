@@ -1,0 +1,20 @@
+# systemd unit for qinu-exporter.
+# Install: copy to /etc/systemd/system/, adjust ExecStart, then
+#   sudo systemctl daemon-reload && sudo systemctl enable --now qinu-exporter
+[Unit]
+Description=Prometheus exporter for Qinu cryostat temperatures
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Path of the venv the exporter was installed into; adjust the target address.
+ExecStart=/opt/qinu-exporter/venv/bin/qinu-exporter --target fridge1=192.168.1.10
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
