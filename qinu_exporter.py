@@ -12,6 +12,7 @@ Exposed metrics (``cryostat`` is the configured target name):
   thermometers
 * ``qinu_thermometer_resistance_ohms{cryostat, sensor}`` - raw value of
   resistance thermometers
+* ``qinu_heater_power_watts{cryostat}`` - power of the heater
 * ``qinu_up{cryostat}`` - 1 if the cryostat could be queried, otherwise 0
 * ``qinu_query_duration_seconds{cryostat}`` - time taken by the query
 
@@ -50,6 +51,8 @@ DEFAULT_PORT = 9877
 DEFAULT_LISTEN_ADDRESS = "0.0.0.0"
 DEFAULT_TIMEOUT = 5.0
 THERMOMETERS_ENDPOINT = "thermometers"
+# Channel in /thermometers that is no thermometer: its "T" is the heater power in watts.
+HEATER_CHANNEL = "Heater"
 
 
 class Target(NamedTuple):
@@ -67,9 +70,16 @@ class Reading(NamedTuple):
     resistance: Optional[float]  # ohms ("R"), for resistance thermometers
 
 
+class Status(NamedTuple):
+    """What a cryostat reports in /thermometers."""
+
+    readings: Dict[str, Reading]  # thermometers by sensor name
+    heater_power: Optional[float]  # watts; None if not reported or invalid
+
+
 class QueryResult(NamedTuple):
     target: Target
-    readings: Optional[Dict[str, Reading]]  # None if the query failed
+    status: Optional[Status]  # None if the query failed
     duration: float
     error: Optional[str]
 
@@ -105,8 +115,8 @@ def _number(value: Any) -> Optional[float]:
     return value if math.isfinite(value) else None
 
 
-def parse_thermometers(data: Any) -> Dict[str, Reading]:
-    """Extract ``{sensor: Reading}`` from a ``/thermometers`` response.
+def parse_thermometers(data: Any) -> Status:
+    """Extract the thermometer readings and heater power from a ``/thermometers`` response.
 
     The GHS returns a list of groups of thermometers, apparently one per
     readout device, for example::
@@ -118,13 +128,18 @@ def parse_thermometers(data: Any) -> Dict[str, Reading]:
     the raw value it was calculated from: a voltage (``"V"``) for diode
     thermometers or a resistance (``"R"``) for resistance thermometers.
 
+    The ``"Heater"`` channel is no thermometer: its ``"T"`` is the heater
+    power in watts (``0`` while the heater is off). Its ``"R"`` is not
+    exported, as its meaning is not known.
+
     All groups are merged; should a sensor name appear twice, the later one
-    wins. Entries without a positive, finite temperature are left out: the
-    ``"Heater"`` channel, for instance, reports ``T = 0``. Raises
-    ``ValueError`` if the response does not have this shape.
+    wins. Thermometers without a positive, finite temperature and a negative
+    or invalid heater power are left out. Raises ``ValueError`` if the
+    response does not have this shape.
     """
     groups = data if isinstance(data, list) else [data]
     readings: Dict[str, Reading] = {}
+    heater_power: Optional[float] = None
     entries_seen = 0
     for group in groups:
         if not isinstance(group, dict):
@@ -133,20 +148,24 @@ def parse_thermometers(data: Any) -> Dict[str, Reading]:
             if not isinstance(entry, dict) or "T" not in entry:
                 continue  # not a thermometer entry
             entries_seen += 1
+            if sensor == HEATER_CHANNEL:
+                power = _number(entry["T"])
+                heater_power = power if power is not None and power >= 0 else None
+                continue
             temperature = _number(entry["T"])
             if temperature is None or temperature <= 0:
-                continue  # no valid temperature, e.g. the heater channel (T = 0)
+                continue  # no valid temperature
             readings[str(sensor)] = Reading(
                 temperature, _number(entry.get("V")), _number(entry.get("R"))
             )
 
     if entries_seen == 0:
         raise ValueError("response contains no thermometer readings")
-    return readings
+    return Status(readings, heater_power)
 
 
-def fetch_readings(target: Target, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Reading]:
-    """Query a cryostat and return the current reading of each thermometer."""
+def fetch_status(target: Target, timeout: float = DEFAULT_TIMEOUT) -> Status:
+    """Query a cryostat for its thermometer readings and heater power."""
     response = requests.get(target.url + THERMOMETERS_ENDPOINT, timeout=timeout)
     response.raise_for_status()
     return parse_thermometers(response.json())
@@ -169,14 +188,14 @@ class QinuCollector:
     def query(self, target: Target) -> QueryResult:
         start = time.perf_counter()
         try:
-            readings: Optional[Dict[str, Reading]] = fetch_readings(target, self.timeout)
+            status: Optional[Status] = fetch_status(target, self.timeout)
             error = None
         except (requests.RequestException, ValueError) as exc:
             # requests' JSONDecodeError is a subclass of ValueError
-            readings, error = None, "%s: %s" % (type(exc).__name__, exc)
+            status, error = None, "%s: %s" % (type(exc).__name__, exc)
         duration = time.perf_counter() - start
         self._log_state(target, error)
-        return QueryResult(target, readings, duration, error)
+        return QueryResult(target, status, duration, error)
 
     def _log_state(self, target: Target, error: Optional[str]) -> None:
         """Log only when a target changes between up and down, to keep logs short."""
@@ -214,6 +233,11 @@ class QinuCollector:
                 labels=["cryostat", "sensor"],
             ),
             GaugeMetricFamily(
+                "qinu_heater_power_watts",
+                "Power of the heater (\"Heater\" channel) in watts.",
+                labels=["cryostat"],
+            ),
+            GaugeMetricFamily(
                 "qinu_up",
                 "Whether the cryostat could be queried (1) or not (0).",
                 labels=["cryostat"],
@@ -231,12 +255,16 @@ class QinuCollector:
 
     def collect(self) -> Iterator[GaugeMetricFamily]:
         families = self._families()
-        temperature, voltage, resistance, up, duration = families
+        temperature, voltage, resistance, heater_power, up, duration = families
         for result in self.query_all():
             name = result.target.name
-            up.add_metric([name], 0.0 if result.readings is None else 1.0)
+            up.add_metric([name], 0.0 if result.status is None else 1.0)
             duration.add_metric([name], result.duration)
-            for sensor, reading in sorted((result.readings or {}).items()):
+            if result.status is None:
+                continue
+            if result.status.heater_power is not None:
+                heater_power.add_metric([name], result.status.heater_power)
+            for sensor, reading in sorted(result.status.readings.items()):
                 temperature.add_metric([name, sensor], reading.temperature)
                 if reading.voltage is not None:
                     voltage.add_metric([name, sensor], reading.voltage)
@@ -314,20 +342,23 @@ def run_once(collector: QinuCollector, out=None) -> int:
     failed = False
     for result in collector.query_all():
         target = result.target
-        if result.readings is None:
+        if result.status is None:
             failed = True
             print("%s (%s): ERROR %s" % (target.name, target.url, result.error), file=out)
             continue
         print("%s (%s): %.3f s" % (target.name, target.url, result.duration), file=out)
-        if not result.readings:
+        readings = result.status.readings
+        if not readings:
             print("  (no valid temperature readings)", file=out)
-        for sensor, reading in result.readings.items():
+        for sensor, reading in readings.items():
             raw = ""
             if reading.voltage is not None:
                 raw += "  V = %.6g V" % reading.voltage
             if reading.resistance is not None:
                 raw += "  R = %.6g Ohm" % reading.resistance  # ASCII: Windows consoles
             print("  %-10s %-12s%s" % (sensor, "%.6g K" % reading.temperature, raw), file=out)
+        if result.status.heater_power is not None:
+            print("  %-10s %.6g W" % (HEATER_CHANNEL, result.status.heater_power), file=out)
     return 1 if failed else 0
 
 

@@ -17,6 +17,7 @@ Temperaturen.
 | `qinu_temperature_kelvin` | `cryostat`, `sensor` | Temperatur des Sensors in Kelvin |
 | `qinu_thermometer_voltage_volts` | `cryostat`, `sensor` | gemessene Spannung (Diodenthermometer, Feld `V`) |
 | `qinu_thermometer_resistance_ohms` | `cryostat`, `sensor` | gemessener Widerstand (Widerstandsthermometer wie `MC`, Feld `R`) |
+| `qinu_heater_power_watts` | `cryostat` | Leistung des Heaters in Watt (0, wenn er aus ist) |
 | `qinu_up` | `cryostat` | 1, wenn der Kryostat abgefragt werden konnte, sonst 0 |
 | `qinu_query_duration_seconds` | `cryostat` | Dauer der Abfrage |
 
@@ -28,6 +29,7 @@ qinu_temperature_kelvin{cryostat="fridge1",sensor="Still"} 0.618
 qinu_temperature_kelvin{cryostat="fridge1",sensor="Pipeline"} 3.424334439090084
 qinu_thermometer_voltage_volts{cryostat="fridge1",sensor="Still"} 2.463163
 qinu_thermometer_resistance_ohms{cryostat="fridge1",sensor="MC"} 16031.38
+qinu_heater_power_watts{cryostat="fridge1"} 0.0
 qinu_up{cryostat="fridge1"} 1.0
 ```
 
@@ -42,9 +44,12 @@ Der GHS liefert eine Liste von Gruppen, offenbar eine pro Auslesegerät:
 ```
 
 Der Exporter führt alle Gruppen zusammen. Die Sensornamen werden unverändert
-als Label `sensor` übernommen. Einträge ohne gültige, positive Temperatur
-werden weggelassen, darunter der Kanal `Heater`, der `T = 0` meldet und kein
-Thermometer ist.
+als Label `sensor` übernommen, Thermometer ohne gültige, positive Temperatur
+werden weggelassen.
+
+Der Kanal `Heater` ist kein Thermometer: Sein Feld `T` ist die Heizleistung in
+Watt. Sie wird als `qinu_heater_power_watts` exportiert. Das Feld `R` des
+Heaters wird nicht exportiert, da seine Bedeutung unklar ist.
 
 ## Installation
 
